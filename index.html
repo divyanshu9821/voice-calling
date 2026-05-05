@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+</head>
+
+<body>
+    <table>
+        <tr>
+            <td><label for="user-id">User ID</label></td>
+            <td><input type="text" id="user-id" autocomplete="off"></td>
+            <td><button id="register">Register</button></td>
+        </tr>
+        <tr>
+            <td><label for="recipient-id">Recepient ID</label></td>
+            <td><select id="recipient-id"></select></td>
+            <td><button id="connect">Connect</button></td>
+            <td><button id="disconnect">Disconnect</button></td>
+        </tr>
+        <audio src=""></audio>
+    </table>
+    <script src="/socket.io/socket.io.js"></script>
+    <script>
+        /**
+         * @param {string} sel
+         * @return {HTMLElement}
+         */
+        const $ = sel => document.querySelector(sel)
+        /**
+         * @param {string} sel
+         * @return {HTMLElement[]}
+         */
+        const $$ = sel => document.querySelectorAll(sel)
+
+        const socket = io()
+
+        socket.on("user-registered", function (ids) {
+            const selectRecipientId = $("#recipient-id")
+            selectRecipientId.innerHTML = ""
+            ids.forEach(function (id) {
+                const option = document.createElement("option")
+                option.value = option.textContent = id;
+                selectRecipientId.append(option)
+            })
+        })
+
+        socket.emit("sync-user")
+
+        $("#register").onclick = function () {
+            const inputUserId = $("#user-id")
+            if (!inputUserId.value) return
+
+            socket.emit("register-user", inputUserId.value, (data) => {
+                if(data == false){
+                    alert('Some one has already taken this User Id Please choose different')
+                    return;
+                }else{
+                    $("#register").setAttribute("disabled", true)
+                    inputUserId.setAttribute("disabled", true)
+                }
+            })
+
+        }
+
+
+        /////////////////////////////////////////////// webrtc //////////////////////////////////////////////////
+
+        let peerConnection = null
+
+        function setPeerConnection() {
+            peerConnection = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] })
+            
+            peerConnection.onicecandidate = function (event) {
+                if (event.candidate) {
+                    socket.emit("candidate", {
+                        recipientId: $("#recipient-id").value,
+                        candidate: event.candidate
+                    })
+                }
+            }
+
+            peerConnection.ontrack = function (event) {
+                const audioTrack = $('audio')
+                if (audioTrack.srcObject != event.streams[0]) {
+                    audioTrack.srcObject = event.streams[0]
+                }
+                audioTrack.play()
+            }
+        }
+
+        setPeerConnection();
+
+        const iceCandidates = []
+
+        async function addIceCandidate(candidate) {
+            await peerConnection.addIceCandidate(new RTCIceCandidate(candidate))
+        }
+
+        async function setRemoteDescription(offerOrAnswer) {
+            await peerConnection.setRemoteDescription(new RTCSessionDescription(offerOrAnswer))
+        }
+
+        async function processQueuedCandidates() {
+            while (iceCandidates.length > 0) {
+                const candidate = iceCandidates.shift();
+                await addIceCandidate(candidate)
+            }
+        }
+
+        async function handleTrack() {
+            const streams = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+            streams.getTracks().forEach(function (track) {
+                peerConnection.addTrack(track, streams)
+            })
+        }
+
+        async function hangup() {
+            if (peerConnection) {
+                peerConnection.getSenders().forEach(sender => {
+                    if (sender.track) {
+                        sender.track.stop();
+                    }
+                });
+                peerConnection.close();
+                $('audio').srcObject = null;
+                setPeerConnection();
+            }
+            $("#connect").disabled = false;
+            $("#recipient-id").disabled = false;
+        }
+
+        $("#disconnect").onclick = async function () {
+            hangup()
+            socket.emit('hangup', { recipientId: $("#recipient-id").value })
+        }
+
+        $("#connect").onclick = async function () {
+            const selectRecipientId = $("#recipient-id");
+            if (!selectRecipientId.value) return;
+            selectRecipientId.disabled = true;
+            $("#connect").disabled = true;
+            await handleTrack();
+            const offer = await peerConnection.createOffer()
+            await peerConnection.setLocalDescription(offer)
+            socket.emit("offer", {
+                recipientId: selectRecipientId.value,
+                offer
+            })
+        }
+
+        socket.on("offer", async function (data) {
+            $("#connect").disabled = true;
+            $("#recipient-id").disabled = true;
+            $$('option').forEach(function (option) {
+                if (option.value == data.senderId) {
+                    option.selected = true;
+                }
+            })
+            await handleTrack();
+            await setRemoteDescription(data.offer);
+            await processQueuedCandidates();
+
+            const answer = await peerConnection.createAnswer();
+            await peerConnection.setLocalDescription(answer);
+            socket.emit("answer", {
+                recipientId: data.senderId,
+                answer
+            });
+        })
+
+        socket.on("answer", async function (data) {
+            await setRemoteDescription(data.answer);
+            await processQueuedCandidates();
+        })
+
+        socket.on("candidate", async function (data) {
+            if (peerConnection.remoteDescription) {
+                await addIceCandidate(data.candidate)
+            } else {
+                iceCandidates.push(data.candidate)
+            }
+        })
+
+        socket.on("hangup", () => hangup())
+    </script>
+</body>
+
+</html>
